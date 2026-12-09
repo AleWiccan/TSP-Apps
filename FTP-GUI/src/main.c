@@ -25,6 +25,8 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <strings.h>
+#include <sys/statvfs.h>
 
 /* ---------------------------------------------------------------------- */
 /* Configuracion general                                                  */
@@ -40,6 +42,17 @@
 
 #define PASS_MAX 64
 #define MSG_MAX  128
+
+/* Indicador de almacenamiento */
+#define STORAGE_REFRESH_MS 15000   /* cada cuantos ms se actualiza */
+#define MAX_STOR 16
+
+/* Layout: pantalla dividida en dos mitades */
+#define SPLIT_X  640
+#define LEFT_X   40
+#define LEFT_W   560
+#define RIGHT_X  680
+#define RIGHT_W  560
 
 /* Paleta morada de acento */
 static const SDL_Color COL_BG        = {18, 14, 26, 255};   /* fondo casi negro-violeta */
@@ -57,6 +70,13 @@ static const SDL_Color COL_KEY_SEL   = {168, 85, 247, 255};
 /* Estado de la aplicacion                                                */
 /* ---------------------------------------------------------------------- */
 
+typedef struct {
+    char dev[64];     /* p.ej. /dev/mmcblk0p7 */
+    char mount[96];   /* p.ej. /mnt/SDCARD */
+    unsigned long long total, used, free;
+    int is_sd;
+} StorageEntry;
+
 typedef enum {
     STATE_MENU = 0,
     STATE_PASSWORD
@@ -68,6 +88,7 @@ typedef struct {
     TTF_Font *font_big;
     TTF_Font *font_med;
     TTF_Font *font_small;
+    TTF_Font *font_tiny;
 
     SDL_Joystick *joy;
 
@@ -75,9 +96,12 @@ typedef struct {
     AppState state;
 
     /* menu */
-    int menu_index;      /* 0 = toggle ftp, 1 = cambiar clave, 2 = salir */
+    int menu_index;      /* 0 = toggle ftp, 1 = cambiar contrasena, 2 = salir */
     int ftp_running;
     char ip[64];
+    StorageEntry stor[MAX_STOR];
+    int stor_n;
+    Uint32 last_stor_check;
     Uint32 last_ip_check;
     Uint32 last_ftp_check;
 
@@ -280,36 +304,229 @@ static void set_message(App *a, const char *text, SDL_Color color, Uint32 ms) {
 /* Pantalla: Menu principal                                               */
 /* ---------------------------------------------------------------------- */
 
+/* ---------------------------------------------------------------------- */
+/* Almacenamiento (memoria interna, particiones y MicroSD)                */
+/* ---------------------------------------------------------------------- */
+
+static int fs_is_real(const char *t) {
+    static const char *ok[] = { "ext2", "ext3", "ext4", "vfat", "msdos", "exfat",
+        "f2fs", "ntfs", "ntfs3", "fuseblk", "squashfs", "ubifs", "jffs2", NULL };
+    for (int i = 0; ok[i]; i++) if (strcmp(t, ok[i]) == 0) return 1;
+    return 0;
+}
+
+/* La MicroSD es lo que esta montado en /mnt/SDCARD */
+static int path_is_sdcard(const char *m) {
+    return strncasecmp(m, "/mnt/sdcard", 11) == 0;
+}
+
+/* Lee /proc/mounts y statvfs() de cada dispositivo de bloque real. */
+static int storage_scan(StorageEntry *out, int max) {
+    FILE *f = fopen("/proc/mounts", "r");
+    if (!f) return 0;
+    char line[512];
+    int n = 0;
+    while (fgets(line, sizeof(line), f)) {
+        char dev[64], mnt[96], fst[32];
+        if (sscanf(line, "%63s %95s %31s", dev, mnt, fst) != 3) continue;
+        if (strncmp(dev, "/dev/", 5) != 0 || !fs_is_real(fst)) continue;
+
+        int idx = -1;
+        for (int i = 0; i < n; i++) {
+            if (strcmp(out[i].dev, dev) == 0) { idx = i; break; }
+        }
+        if (idx >= 0) { /* mismo dispositivo montado dos veces: preferir /mnt/SDCARD */
+            if (!out[idx].is_sd && path_is_sdcard(mnt)) {
+                snprintf(out[idx].mount, sizeof(out[idx].mount), "%s", mnt);
+                out[idx].is_sd = 1;
+            }
+            continue;
+        }
+        if (n >= max) break;
+
+        struct statvfs sv;
+        if (statvfs(mnt, &sv) != 0 || sv.f_blocks == 0) continue;
+        unsigned long long fr = sv.f_frsize ? sv.f_frsize : sv.f_bsize;
+
+        StorageEntry *e = &out[n++];
+        snprintf(e->dev, sizeof(e->dev), "%s", dev);
+        snprintf(e->mount, sizeof(e->mount), "%s", mnt);
+        e->total = (unsigned long long)sv.f_blocks * fr;
+        e->free  = (unsigned long long)sv.f_bavail * fr;
+        e->used  = (unsigned long long)(sv.f_blocks - sv.f_bfree) * fr;
+        e->is_sd = path_is_sdcard(mnt);
+    }
+    fclose(f);
+    return n;
+}
+
+static void fmt_size(char *buf, size_t len, unsigned long long b) {
+    double v = (double)b;
+    if (b >= (1ULL << 30))      snprintf(buf, len, "%.1f GB", v / (1024.0 * 1024.0 * 1024.0));
+    else if (b >= (1ULL << 20)) snprintf(buf, len, "%.0f MB", v / (1024.0 * 1024.0));
+    else                        snprintf(buf, len, "%.0f KB", v / 1024.0);
+}
+
+static void draw_text_right(App *a, TTF_Font *font, const char *text, int rx, int y,
+                            SDL_Color color) {
+    int w = 0, h = 0;
+    if (!text || !text[0]) return;
+    if (TTF_SizeUTF8(font, text, &w, &h) != 0) return;
+    draw_text(a, font, text, rx - w, y, color, 0);
+}
+
+static void draw_bar(App *a, int x, int y, int w, int h,
+                     unsigned long long used, unsigned long long total) {
+    SDL_Rect track = { x, y, w, h };
+    fill_rounded_ish(a, track, COL_KEY);
+    if (total > 0) {
+        double frac = (double)used / (double)total;
+        if (frac > 1.0) frac = 1.0;
+        int fw = (int)(frac * w);
+        if (used > 0 && fw < 2) fw = 2;
+        SDL_Rect fill = { x, y, fw, h };
+        fill_rounded_ish(a, fill, frac >= 0.90 ? COL_ERR : COL_ACCENT);
+    }
+    draw_rect_border(a, track, COL_ACCENT_D, 1);
+}
+
+/* Fila grande (MicroSD / total interno). Devuelve la altura usada. */
+static int draw_storage_big(App *a, int x, int y, int w, const char *title, int present,
+                            unsigned long long used, unsigned long long freeb) {
+    draw_text(a, a->font_small, title, x, y, COL_TEXT, 0);
+    if (!present) {
+        draw_text_right(a, a->font_small, "No detectada", x + w, y, COL_TEXT_DIM);
+        draw_bar(a, x, y + 32, w, 22, 0, 0);
+        return 90;
+    }
+    unsigned long long denom = used + freeb;
+    int pct = denom ? (int)(used * 100 / denom) : 0;
+    char right[32], su[32], sf[32], line[96];
+    snprintf(right, sizeof(right), "%d%% usado", pct);
+    draw_text_right(a, a->font_small, right, x + w, y, COL_TEXT_DIM);
+    draw_bar(a, x, y + 32, w, 22, used, denom);
+    fmt_size(su, sizeof(su), used);
+    fmt_size(sf, sizeof(sf), freeb);
+    snprintf(line, sizeof(line), "Usado %s     Libre %s", su, sf);
+    draw_text(a, a->font_tiny, line, x, y + 58, COL_TEXT_DIM, 0);
+    return 90;
+}
+
+/* Fila compacta de una particion. Devuelve la altura usada. */
+static int draw_storage_part(App *a, int x, int y, int w, const StorageEntry *e) {
+    char st[32], su[32], sf[32], name[160], right[96];
+    fmt_size(st, sizeof(st), e->total);
+    fmt_size(su, sizeof(su), e->used);
+    fmt_size(sf, sizeof(sf), e->free);
+    snprintf(name, sizeof(name), "%.22s  %s", e->mount, st);
+    snprintf(right, sizeof(right), "usado %s  libre %s", su, sf);
+    draw_text(a, a->font_tiny, name, x, y, COL_TEXT, 0);
+    draw_text_right(a, a->font_tiny, right, x + w, y, COL_TEXT_DIM);
+    draw_bar(a, x, y + 26, w, 12, e->used, e->used + e->free);
+    return 52;
+}
+
+static void render_storage_panel(App *a) {
+    const int x = RIGHT_X, w = RIGHT_W;
+
+    SDL_Rect sep = { SPLIT_X, 40, 2, SCREEN_H - 80 };
+    fill_rounded_ish(a, sep, COL_ACCENT_D);
+
+    draw_text(a, a->font_big, "Almacenamiento", x, 40, COL_TEXT, 0);
+    SDL_Rect underline = { x, 100, 220, 4 };
+    fill_rounded_ish(a, underline, COL_ACCENT);
+
+    unsigned long long it = 0, iu = 0, ifree = 0;
+    int have_int = 0, have_sd = 0, sd_idx = -1, nparts = 0;
+    for (int i = 0; i < a->stor_n; i++) {
+        const StorageEntry *e = &a->stor[i];
+        if (e->is_sd) {
+            if (!have_sd) { have_sd = 1; sd_idx = i; }
+        } else {
+            have_int = 1; nparts++;
+            it += e->total; iu += e->used; ifree += e->free;
+        }
+    }
+
+    char title[96], st[32];
+    int y = 125;
+
+    /* MicroSD */
+    if (have_sd) {
+        const StorageEntry *e = &a->stor[sd_idx];
+        fmt_size(st, sizeof(st), e->total);
+        snprintf(title, sizeof(title), "MicroSD  %s", st);
+        y += draw_storage_big(a, x, y, w, title, 1, e->used, e->free);
+    } else {
+        y += draw_storage_big(a, x, y, w, "MicroSD", 0, 0, 0);
+    }
+    y += 4;
+
+    /* Memoria interna (suma de sus particiones) */
+    if (have_int) {
+        fmt_size(st, sizeof(st), it);
+        snprintf(title, sizeof(title), "Memoria interna  %s", st);
+        y += draw_storage_big(a, x, y, w, title, 1, iu, ifree);
+    } else {
+        y += draw_storage_big(a, x, y, w, "Memoria interna", 0, 0, 0);
+    }
+
+    /* Particiones internas */
+    if (nparts > 0) {
+        draw_text(a, a->font_small, "Particiones", x, y, COL_ACCENT, 0);
+        y += 32;
+        int max_rows = (690 - y) / 52;
+        int shown = 0;
+        for (int i = 0; i < a->stor_n; i++) {
+            const StorageEntry *e = &a->stor[i];
+            if (e->is_sd) continue;
+            if (nparts > max_rows && shown >= max_rows - 1) {
+                char more[32];
+                snprintf(more, sizeof(more), "+%d mas", nparts - shown);
+                draw_text(a, a->font_tiny, more, x, y, COL_TEXT_DIM, 0);
+                break;
+            }
+            y += draw_storage_part(a, x, y, w, e);
+            shown++;
+        }
+    }
+
+    char upd[48];
+    snprintf(upd, sizeof(upd), "Se actualiza cada %d s", STORAGE_REFRESH_MS / 1000);
+    draw_text_right(a, a->font_tiny, upd, x + w, 678, COL_TEXT_DIM);
+}
+
 #define MENU_ITEMS 3
 
 static void render_menu(App *a) {
+    const int lx = LEFT_X, lw = LEFT_W;
     SDL_SetRenderDrawColor(a->rend, COL_BG.r, COL_BG.g, COL_BG.b, 255);
     SDL_RenderClear(a->rend);
 
     /* Cabecera */
-    draw_text(a, a->font_big, "Servidor FTP", 60, 40, COL_TEXT, 0);
-    SDL_Rect underline = { 60, 100, 220, 4 };
+    draw_text(a, a->font_big, "Servidor FTP", lx, 40, COL_TEXT, 0);
+    SDL_Rect underline = { lx, 100, 220, 4 };
     fill_rounded_ish(a, underline, COL_ACCENT);
 
     /* Panel de estado (IP + estado del servicio) */
-    SDL_Rect panel = { 60, 150, SCREEN_W - 120, 140 };
+    SDL_Rect panel = { lx, 150, lw, 140 };
     fill_rounded_ish(a, panel, COL_PANEL);
     draw_rect_border(a, panel, COL_ACCENT_D, 2);
 
-    draw_text(a, a->font_small, "Direccion IP", panel.x + 30, panel.y + 20, COL_TEXT_DIM, 0);
-    draw_text(a, a->font_med, a->ip, panel.x + 30, panel.y + 46, COL_TEXT, 0);
+    draw_text(a, a->font_small, "Direccion IP", panel.x + 24, panel.y + 18, COL_TEXT_DIM, 0);
+    draw_text(a, a->font_med, a->ip, panel.x + 24, panel.y + 44, COL_TEXT, 0);
 
     const char *status_txt = a->ftp_running ? "ACTIVO" : "DETENIDO";
     SDL_Color status_col = a->ftp_running ? COL_OK : COL_TEXT_DIM;
-    draw_text(a, a->font_small, "Estado del servicio", panel.x + 420, panel.y + 20, COL_TEXT_DIM, 0);
-    draw_text(a, a->font_med, status_txt, panel.x + 420, panel.y + 46, status_col, 0);
+    draw_text_right(a, a->font_small, "Estado", panel.x + lw - 24, panel.y + 18, COL_TEXT_DIM);
+    draw_text_right(a, a->font_med, status_txt, panel.x + lw - 24, panel.y + 44, status_col);
 
     if (a->ftp_running) {
-        char portline[64];
+        char portline[96];
         snprintf(portline, sizeof(portline), "ftp://%s:%s", a->ip, FTP_PORT);
-        draw_text(a, a->font_small, portline, panel.x + 30, panel.y + 95, COL_ACCENT, 0);
+        draw_text(a, a->font_small, portline, panel.x + 24, panel.y + 98, COL_ACCENT, 0);
     } else {
-        draw_text(a, a->font_small, "Usuario: root", panel.x + 30, panel.y + 95, COL_TEXT_DIM, 0);
+        draw_text(a, a->font_small, "Usuario: root", panel.x + 24, panel.y + 98, COL_TEXT_DIM, 0);
     }
 
     /* Opciones del menu */
@@ -318,26 +535,29 @@ static void render_menu(App *a) {
     snprintf(toggle_label, sizeof(toggle_label), "%s servicio FTP",
              a->ftp_running ? "Detener" : "Iniciar");
     labels[0] = toggle_label;
-    labels[1] = "Cambiar clave";
+    labels[1] = "Cambiar contrasena";
     labels[2] = "Salir";
 
-    int base_y = 340;
+    int base_y = 330;
     for (int i = 0; i < MENU_ITEMS; i++) {
-        SDL_Rect item = { 60, base_y + i * 90, SCREEN_W - 120, 72 };
+        SDL_Rect item = { lx, base_y + i * 90, lw, 72 };
         int sel = (i == a->menu_index);
         fill_rounded_ish(a, item, sel ? COL_ACCENT_D : COL_PANEL);
         if (sel) draw_rect_border(a, item, COL_ACCENT, 3);
-        draw_text(a, a->font_med, labels[i], item.x + 30, item.y + 18, COL_TEXT, 0);
+        draw_text(a, a->font_med, labels[i], item.x + 28, item.y + 18, COL_TEXT, 0);
     }
 
     /* Mensaje temporal */
     if (a->msg[0] && SDL_GetTicks() < a->msg_until) {
-        draw_text(a, a->font_small, a->msg, SCREEN_W / 2, 630, a->msg_color, 1);
+        draw_text(a, a->font_small, a->msg, lx + lw / 2, 620, a->msg_color, 1);
     }
 
     /* Ayuda de botones */
-    draw_text(a, a->font_small, "A: Seleccionar    B/SELECT: Salir    D-Pad: Navegar",
-               SCREEN_W / 2, 670, COL_TEXT_DIM, 1);
+    draw_text(a, a->font_tiny, "A: Elegir    B/SELECT: Salir    D-Pad: Mover",
+               lx + lw / 2, 672, COL_TEXT_DIM, 1);
+
+    /* Mitad derecha: almacenamiento */
+    render_storage_panel(a);
 
     SDL_RenderPresent(a->rend);
 }
@@ -350,7 +570,7 @@ static void render_password(App *a) {
     SDL_SetRenderDrawColor(a->rend, COL_BG.r, COL_BG.g, COL_BG.b, 255);
     SDL_RenderClear(a->rend);
 
-    draw_text(a, a->font_big, "Cambiar clave (root)", 60, 30, COL_TEXT, 0);
+    draw_text(a, a->font_big, "Cambiar contrasena (root)", 60, 30, COL_TEXT, 0);
     SDL_Rect underline = { 60, 90, 460, 4 };
     fill_rounded_ish(a, underline, COL_ACCENT);
 
@@ -455,16 +675,16 @@ static void kb_activate(App *a) {
         a->pass_buf[0] = '\0';
     } else if (strcmp(label, "GUARDAR") == 0) {
         if (a->pass_len < 4) {
-            set_message(a, "La clave debe tener al menos 4 caracteres", COL_ERR, 2500);
+            set_message(a, "La contrasena debe tener al menos 4 caracteres", COL_ERR, 2500);
             return;
         }
         if (change_root_password(a->pass_buf)) {
-            set_message(a, "Clave actualizada correctamente", COL_OK, 2500);
+            set_message(a, "Contrasena actualizada correctamente", COL_OK, 2500);
             a->pass_len = 0;
             a->pass_buf[0] = '\0';
             a->state = STATE_MENU;
         } else {
-            set_message(a, "Error al cambiar la clave", COL_ERR, 2500);
+            set_message(a, "Error al cambiar la contrasena", COL_ERR, 2500);
         }
     } else if (strcmp(label, "CANCELAR") == 0) {
         a->pass_len = 0;
@@ -531,14 +751,14 @@ static void handle_button(App *a, LogicalButton btn) {
             case BTN_Y:     a->show_pass = !a->show_pass; break;
             case BTN_START: {
                 if (a->pass_len < 4) {
-                    set_message(a, "La clave debe tener al menos 4 caracteres", COL_ERR, 2500);
+                    set_message(a, "La contrasena debe tener al menos 4 caracteres", COL_ERR, 2500);
                 } else if (change_root_password(a->pass_buf)) {
-                    set_message(a, "Clave actualizada correctamente", COL_OK, 2500);
+                    set_message(a, "Contrasena actualizada correctamente", COL_OK, 2500);
                     a->pass_len = 0;
                     a->pass_buf[0] = '\0';
                     a->state = STATE_MENU;
                 } else {
-                    set_message(a, "Error al cambiar la clave", COL_ERR, 2500);
+                    set_message(a, "Error al cambiar la contrasena", COL_ERR, 2500);
                 }
                 break;
             }
@@ -640,7 +860,8 @@ int main(int argc, char **argv) {
     a.font_big   = load_font(48);
     a.font_med   = load_font(32);
     a.font_small = load_font(22);
-    if (!a.font_big || !a.font_med || !a.font_small) {
+    a.font_tiny  = load_font(18);
+    if (!a.font_big || !a.font_med || !a.font_small || !a.font_tiny) {
         fprintf(stderr, "No se pudo cargar ninguna fuente TTF\n");
         return 1;
     }
@@ -654,6 +875,8 @@ int main(int argc, char **argv) {
     a.ftp_running = ftp_is_running();
     a.last_ip_check = SDL_GetTicks();
     a.last_ftp_check = SDL_GetTicks();
+    a.stor_n = storage_scan(a.stor, MAX_STOR);
+    a.last_stor_check = SDL_GetTicks();
 
     SDL_StartTextInput(); /* por si hay teclado fisico/BT conectado */
 
@@ -723,6 +946,11 @@ int main(int argc, char **argv) {
             a.last_ftp_check = now;
         }
 
+        if (now - a.last_stor_check >= STORAGE_REFRESH_MS) {
+            a.stor_n = storage_scan(a.stor, MAX_STOR);
+            a.last_stor_check = now;
+        }
+
         if (a.state == STATE_MENU) render_menu(&a);
         else render_password(&a);
 
@@ -734,6 +962,7 @@ int main(int argc, char **argv) {
     if (a.font_big) TTF_CloseFont(a.font_big);
     if (a.font_med) TTF_CloseFont(a.font_med);
     if (a.font_small) TTF_CloseFont(a.font_small);
+    if (a.font_tiny) TTF_CloseFont(a.font_tiny);
     SDL_DestroyRenderer(a.rend);
     SDL_DestroyWindow(a.win);
     TTF_Quit();

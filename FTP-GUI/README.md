@@ -9,6 +9,10 @@ Interfaz grafica en C + SDL2 para el servicio FTP (`tcpsvd` + `ftpd` de busybox)
 - El servicio FTP, una vez iniciado, **sigue corriendo en segundo plano** aunque
   cierres la app (se lanza desacoplado con `setsid()` + doble fork, así el
   Stock OS no lo mata al volver al menú).
+- Mitad derecha de la pantalla con el **indicador de almacenamiento**: MicroSD,
+  total de la memoria interna y cada una de sus particiones (usado / libre),
+  con barras moradas (rojas al superar el 90 %). Se actualiza solo cada 5 s
+  (constante `STORAGE_REFRESH_MS` en `src/main.c`).
 - Tema visual con acentos morados.
 
 ## 1. Antes de compilar: pon una fuente TTF
@@ -99,3 +103,13 @@ el sistema — cámbiala desde la app si quieres una nueva).
   autentica `ftpd`.
 - El servidor se lanza vía `tcpsvd -vE 0.0.0.0 21 ftpd -w /mnt/SDCARD`,
   igual que en el script original, sirviendo la SD completa.
+
+## Indicador de almacenamiento
+
+- Se leen los dispositivos de bloque montados desde `/proc/mounts` y su uso con
+  `statvfs()`.
+- Lo montado en `/mnt/SDCARD` se muestra como **MicroSD**; el resto de
+  dispositivos de bloque se agrupan como **memoria interna** (suma) y se listan
+  como particiones (hasta ~6 filas; si hay mas, aparece "+N mas").
+- Si alguna particion que no esperabas aparece (o falta), ajusta `fs_is_real()` y
+  `path_is_sdcard()` en `src/main.c`.
